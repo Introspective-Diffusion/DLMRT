@@ -144,3 +144,16 @@ def DG_OVERLAP():
 def DG_SPLITS():
     """DLMRT_DG_SPLITS: FA3 key splits of the sliding layers (default 1 on one GPU, 4 under TP)."""
     return _optional_int("DLMRT_DG_SPLITS")
+
+
+def DG_PREFIX_REUSE():
+    """DLMRT_DG_PREFIX_REUSE: off (default), exact or extended: K/V a request takes over from the previous request
+    (models/diffusion_gemma/prefix.py). exact keeps outputs bitwise a fresh request's; extended equals a fresh request
+    prefilled with the same chunk boundaries."""
+    return _choice("DLMRT_DG_PREFIX_REUSE", "off", ("off", "exact", "extended"))
+
+
+def DG_PREFIX_LOG():
+    """DLMRT_DG_PREFIX_LOG: a file to append one JSON line per DiffusionGemma request with its prefix-reuse decision
+    and the arena's provenance (for formal/prefix_reuse's checker); unset: no log."""
+    return os.environ.get("DLMRT_DG_PREFIX_LOG") or None

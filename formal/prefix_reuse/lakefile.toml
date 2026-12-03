@@ -1,0 +1,10 @@
+name = "prefix_reuse"
+version = "0.1.0"
+defaultTargets = ["PrefixReuse", "prefixcheck"]
+
+[[lean_lib]]
+name = "PrefixReuse"
+
+[[lean_exe]]
+name = "prefixcheck"
+root = "Main"
