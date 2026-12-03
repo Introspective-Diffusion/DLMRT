@@ -8,6 +8,7 @@
     kernels.py    Triton kernels of the forward, the decoder and the batched engine's stages
     engine.py     GemmaEngine: one request at a time, one CUDA graph per canvas
     batched.py    BatchedGemmaEngine: many requests per forward on one GPU, each at its own stage and canvas length
+    prefix.py     which K/V a GemmaEngine request may take over from the previous request (prefix reuse)
 """
 
 from ...quantization.precision import PRECISIONS

@@ -9,8 +9,12 @@ last canvas, whose K/V nothing reads, is never committed.
 
 Each canvas starts right after the tokens before it (no block alignment). Sliding layers see at most
 window - 1 + 256 keys, so one FA3 split count serves every context.
+
+With prefix reuse (DLMRT_DG_PREFIX_REUSE or `prefix_reuse`), a request takes over the K/V the previous request left
+for its leading tokens and prefills only the rest (prefix.py: which positions, and what the outputs then equal).
 """
 
+import json
 import time
 from dataclasses import dataclass
 
@@ -22,11 +26,13 @@ from ...ops.triton import core as kernels
 from ...runtime.generation import Generation, check_prompt
 from . import kernels as gk
 from .config import GemmaDecode
+from .prefix import MODES, Arena, check_chunks
 
 
 @dataclass
 class GemmaGeneration(Generation):
     commits: int  # one fewer than canvases: the last canvas is never committed
+    prefix_reused: int = 0  # leading prompt positions whose K/V came from the previous request
 
     @property
     def commit_forwards(self):
@@ -34,13 +40,18 @@ class GemmaGeneration(Generation):
 
 
 class GemmaEngine:
-    def __init__(self, model, decoder=None, *, trace=False):
+    def __init__(self, model, decoder=None, *, trace=False, prefix_reuse=None):
         """`trace`: also capture a block graph that records every round's input canvas, for `generate(trace=True)`.
         The sliding layers' FA3 KV splits: 1 on one GPU, 4 under TP, where a rank has 1-2 heads, too few CTAs to
-        fill the GPU without splitting the keys; DLMRT_DG_SPLITS overrides them."""
+        fill the GPU without splitting the keys; DLMRT_DG_SPLITS overrides them. `prefix_reuse`: off, exact or
+        extended (prefix.py), default DLMRT_DG_PREFIX_REUSE."""
         self.model = m = model
         self.decoder = decoder or GemmaDecode()
         self.trace = trace
+        self.prefix_reuse = envs.DG_PREFIX_REUSE() if prefix_reuse is None else prefix_reuse
+        if self.prefix_reuse not in MODES:
+            raise ValueError(f"prefix_reuse {self.prefix_reuse!r}: expected one of {MODES}")
+        self.prefix_log = envs.DG_PREFIX_LOG()
         default = 1 if m.group is None else 4
         self.splits = envs.DG_SPLITS() or default
         c = m.config
@@ -69,6 +80,8 @@ class GemmaEngine:
         steps = self.decoder.max_denoising_steps
         self.frames = torch.zeros(steps, b, device=dev, dtype=torch.int64) if trace else None
         self.done = torch.cuda.Event()
+        # Provenance of the K/V arena; graph capture writes it, so it starts empty after the capture.
+        self.arena = Arena(b)
         with torch.cuda.device(dev):
             self._capture()
 
@@ -141,21 +154,30 @@ class GemmaEngine:
         self.block_graphs = block_graphs("round")
         self.traced_graphs = block_graphs("traced") if self.trace else None
 
-    def _prefill(self, ids):
+    def _prefill(self, ids, chunks):
+        """The prompt chunks [(offset, rows)] through the causal commit graph, each as 256 rows (zero tokens after
+        `rows`)."""
         b = self.block
-        for offset in range(0, ids.numel(), b):
-            rows = min(b, ids.numel() - offset)
+        for offset, rows in chunks:
             self.canvas.zero_()
             self.canvas[:rows].copy_(ids[offset:offset + rows])
             self.start.fill_(offset)
             self.end.fill_(offset + b)
             self.graphs["commit"].replay()
 
+    def reset_prefix(self):
+        """Forget the arena's provenance: the next request prefills its whole prompt."""
+        self.arena.clear()
+
     @torch.inference_mode()
-    def generate(self, prompt_ids, max_new_tokens=256, *, seed=None, stop_on_eos=True, on_block=None, trace=False):
+    def generate(self, prompt_ids, max_new_tokens=256, *, seed=None, stop_on_eos=True, on_block=None, trace=False,
+                 prefill_chunks=None):
         """`on_block(token_ids, denoise_steps, elapsed_s, frames)` is called after each canvas (keep it cheap: it is
         timed). With `trace` (an engine built with trace=True), `frames` lists every round's input canvas over the
         emitted positions, random tokens included; otherwise it is None. The emitted tokens are the same either way.
+
+        `prefill_chunks` [(offset, rows)] prefills the whole prompt on those chunk boundaries and reuses nothing: the
+        reference an `extended` reuse equals (prefix.py). Default: reuse per `prefix_reuse`, then 256-row chunks.
         """
         if trace and not self.trace:
             raise ValueError("generate(trace=True) needs GemmaEngine(..., trace=True)")
@@ -167,15 +189,23 @@ class GemmaEngine:
             canvases = (max_new_tokens + b - 1) // b
             if len(ids) + canvases * b > m.max_seq_len:
                 raise ValueError("Request exceeds max_seq_len")
+            if prefill_chunks is None:
+                reused = self.arena.reusable(ids, self.prefix_reuse)
+                chunks = self.arena.chunks(reused, len(ids))
+            else:
+                reused, chunks = 0, check_chunks(prefill_chunks, len(ids), b)
+            before, kept = list(self.arena.segments), self.arena.kept(reused)
+            # Until this request completes, the arena holds a mix no later request may reuse.
+            self.arena.clear()
             seed = self.decoder.seed if seed is None else seed
             eos = set(m.config.eos_token_ids)
             stream = torch.cuda.current_stream().cuda_stream
             torch.cuda.synchronize()
             started = time.perf_counter()
-            self._prefill(torch.tensor(ids, device=m.device, dtype=torch.int64))
+            self._prefill(torch.tensor(ids, device=m.device, dtype=torch.int64), chunks)
             torch.cuda.synchronize()
             prefill_s = time.perf_counter() - started
-            generated, steps = [], []
+            generated, steps, written = [], [], []
             for ordinal in range(canvases):
                 self.params_host[:] = torch.tensor([len(ids) + ordinal * b, ordinal, seed])
                 self.params.copy_(self.params_host, non_blocking=True)
@@ -185,7 +215,9 @@ class GemmaEngine:
                 self.done.record()
                 self.done.synchronize()
                 steps.append(int(self.out_counters[0]))
-                block = self.out_tokens.tolist()[: max_new_tokens - len(generated)]
+                canvas = self.out_tokens.tolist()
+                written.append(canvas)
+                block = canvas[: max_new_tokens - len(generated)]
                 end = next((i for i, t in enumerate(block) if t in eos), None) if stop_on_eos else None
                 block = block if end is None else block[: end + 1]
                 generated.extend(block)
@@ -194,4 +226,17 @@ class GemmaEngine:
                     on_block(block, steps[-1], time.perf_counter() - started, frames)
                 if end is not None or len(generated) == max_new_tokens:
                     break
-            return GemmaGeneration(generated, time.perf_counter() - started, prefill_s, steps, len(steps) - 1)
+            self.arena.record(kept, ids, chunks, written)
+            if self.prefix_log:
+                self._log(ids, reused, chunks, before)
+            return GemmaGeneration(generated, time.perf_counter() - started, prefill_s, steps, len(steps) - 1,
+                                   reused)
+
+    def _log(self, ids, reused, chunks, before):
+        def segments(ss):
+            return [{"start": s.start, "kind": s.kind, "tokens": list(s.tokens)} for s in ss]
+
+        line = {"mode": self.prefix_reuse, "block": self.block, "prompt": ids, "reused": reused,
+                "chunks": [list(c) for c in chunks], "before": segments(before), "after": segments(self.arena.segments)}
+        with open(self.prefix_log, "a") as f:
+            f.write(json.dumps(line) + "\n")

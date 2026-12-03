@@ -54,3 +54,5 @@ kernels into `$TRITON_CACHE_DIR`, and the SGLang-numerics modes' FlashInfer modu
 | `DLMRT_DG_FUSED_QUANT` | `1` | `0`: quantize the NVFP4 experts' input in a separate pass (bit-identical) |
 | `DLMRT_DG_OVERLAP` | `1` | `0`: the dense MLP inline instead of on a side stream next to the experts (bit-identical) |
 | `DLMRT_DG_SPLITS` | `1` on one GPU, `4` under TP | FA3 key splits of the sliding layers |
+| `DLMRT_DG_PREFIX_REUSE` | `off` | `exact`: a request takes over the previous request's K/V for whole 256-token prompt chunks it shares from position 0 (bit-identical to a fresh request); `extended`: also whole committed canvases, equal to a fresh request prefilled on the same chunk boundaries (`models/diffusion_gemma/prefix.py`) |
+| `DLMRT_DG_PREFIX_LOG` | unset | a file to append one JSON line per request with the reuse decision and the arena's provenance (`formal/prefix_reuse`) |

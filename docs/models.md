@@ -137,3 +137,16 @@ uniform-state block diffusion on a Gemma 4 mixture-of-experts backbone. The ORL 
 Under TP: attention heads, dense-MLP columns and the vocabulary split Megatron-style, experts whole (16 per GPU at
 TP=8, read as slices at load), the dense MLP on a side stream next to the experts, three NVLink reductions per layer
 (attention, dense MLP, experts).
+
+- **Prefix reuse** (`DLMRT_DG_PREFIX_REUSE`, or `GemmaEngine(prefix_reuse=...)`; default `off`): a request takes over
+  the K/V the previous request left for its leading tokens and prefills only the rest. The engine records which pass
+  wrote every arena position (a 256-row prefill chunk, a canvas commit, or the last canvas's denoise rounds, which is
+  never reused) and reuses segment by segment while the tokens match (`models/diffusion_gemma/prefix.py`). `exact`
+  reuses only prefill chunks that a fresh request of the new prompt runs too, so outputs are bitwise a fresh
+  request's: several samples of one prompt skip the prefill, and a chat's next turn reuses the previous prompt's
+  whole chunks. `extended` also reuses committed canvases and the previous prompt's last chunk; its outputs equal a
+  fresh request prefilled on the same chunk boundaries (`generate(prefill_chunks=...)`), not bitwise a fresh
+  request's. On one B200 (ORL checkpoint, `exact`): eight samples of a 2,613-token prompt spent 0.10 s instead of
+  0.80 s prefilling (BF16) and 0.054 s instead of 0.42 s (NVFP4); an eight-turn agent chat (2.6k to 8.4k tokens)
+  0.39 s instead of 1.66 s (BF16) and 0.22 s instead of 0.89 s (NVFP4), every output identical to a fresh request
+  (`benchmarks/prefix_reuse.py`, `tests/test_gemma_prefix.py`).
