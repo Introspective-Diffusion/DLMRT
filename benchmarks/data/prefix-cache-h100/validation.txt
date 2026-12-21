@@ -182,3 +182,18 @@ Exit 0
 
 Vendored KVCacheBlock and FreeKVCacheBlockQueue ASTs match vLLM v0.11.2 exactly.
 Only imports and the local BlockHashWithGroupId alias are adapted.
+
+Final allocator eviction regressions (CPU, Python 3.11.2):
+$ python3 -m pytest -q tests/test_prefix_cache.py --tb=short
+.........                                                                [100%]
+9 passed, 1 warning in 1.50s
+Warning: installed anyio pytest plugin uses the deprecated CallSpec2 name.
+
+Final artifact audit:
+- All 113 archived file hashes match manifest.json.
+- 9504 request records; prefix_report.py reproduces all-runs.md exactly.
+- Re-scoring all nine quality runs reproduces their quality.json exactly.
+- All 164 baseline source files match upstream 8baf12e.
+- All 166 measured production files match the final source, except the
+  documented removal of two trailing newlines in runtime/kv_blocks.py.
+- Ruff 0.17.0, compileall, check_imports.py and git diff --check pass.

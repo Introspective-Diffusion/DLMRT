@@ -88,6 +88,45 @@ def test_disabled_cache():
     assert not c.cached
 
 
+def test_evicted_chunk_tail_resumes_at_complete_chunk():
+    c = PrefixCache(5, 4)
+    tokens = list(range(16))
+    c.acquire(0, tokens, 16, 8)
+    c.publish(0)
+    c.release(0)
+    # The unused page and the last prefix page are allocated first.
+    c.acquire(1, [99] * 8, 8, 8)
+    c.release(1)
+    assert len(c.cached) == 3
+    # Three cached pages span one and a half prefill chunks. Recompute
+    # the incomplete chunk instead of resuming in its middle.
+    assert c.can_acquire(tokens, 16, 8)
+    lease = c.acquire(2, tokens, 16, 8)
+    assert lease.reused == 8
+    c.publish(2)
+    c.release(2)
+    assert c.acquire(3, tokens, 16, 8).reused == 16
+
+
+def test_evicting_cold_duplicate_keeps_active_prefix_index():
+    c = PrefixCache(4, 4)
+    tokens = list(range(8))
+    original = c.acquire(0, tokens, 8, 4)
+    duplicate = c.acquire(1, tokens, 8, 4)
+    assert set(original.block_ids).isdisjoint(duplicate.block_ids)
+    c.publish(0)
+    c.publish(1)
+    c.release(1)
+    c.acquire(2, [99] * 8, 8, 4)  # recycle the duplicate's hashed pages
+    assert c.stats["evictions"] == 2
+    assert c.can_acquire(tokens, 8, 4)  # all physical pages are active
+    shared = c.acquire(3, tokens, 8, 4)
+    assert shared.reused == 8 and shared.block_ids == original.block_ids
+    for slot in (0, 2, 3):
+        c.release(slot)
+    assert c.free.num_free_blocks == 4
+
+
 def test_randomized_lease_lifetimes():
     rng = random.Random(1234)
     c = PrefixCache(40, 4)

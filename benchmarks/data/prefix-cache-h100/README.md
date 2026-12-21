@@ -170,6 +170,10 @@ full-test-set result nor a statistical equivalence claim.
   Compute Sanitizer: zero reported memory errors.
 - Cache ownership, batched host/kernel, and Gemma kernel regression:
   95 passed, one invalid parameter combination skipped.
+- The final CPU allocator suite passes all nine cases, including two added
+  eviction regressions: resuming only at a complete prefill chunk after its
+  tail is evicted, and preserving an active prefix index when a duplicate
+  page from a cold miss is recycled.
 - Eight prefix checkpoint cases passed, including warm identity, shared
   private tails, capacity backpressure, callback failures and reentrant calls.
 - Three existing checkpoint tests passed: 256-token identity, adaptive identity,
