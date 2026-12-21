@@ -327,7 +327,8 @@ def test_advance_stages():
     assert t.P[1].tolist() == [100, 0, 0] and t.start[1] == 100 and t.step[1] == 0 and t.remaining[1] == 1
 
 
-def test_admit_and_control():
+@pytest.mark.parametrize("reused", [0, 256])
+def test_admit_and_control(reused):
     """admit: an admitted request starts its prefill with its first prompt rows, a parked one begins its canvas.
     control: run while a request is active and none finished; the decoder / SC flags; requests and rows per mode."""
     from dlmrt.models.diffusion_gemma import kernels as gk
@@ -335,12 +336,13 @@ def test_admit_and_control():
     t = stage_state()
     rows = place(t, [(3, 64, 64), (5, 32, 32)])
     t.mode[3], t.mode[5] = ADMIT, SWITCH
+    t.P[3, 0], t.plen[3] = reused, reused + 100
     t.P[5] = torch.tensor([400, 2, 9], **i32)
     gk.admit(t.mode, t.P, t.tokens, t.canvas, t.accepted, t.start, t.end, t.left, t.step, t.remaining, t.seed,
              t.ordinal, t.slots, t.offsets, t.lengths, t.prompt, t.plen, W, V, BLOCKS)
     torch.cuda.synchronize()
-    assert torch.equal(t.tokens[:64], torch.cat([t.prompt[3, :64]]))
-    assert t.mode[3] == PREFILL and t.start[3] == 0 and t.end[3] == 64
+    assert torch.equal(t.tokens[:64], t.prompt[3, reused:reused + 64])
+    assert t.mode[3] == PREFILL and t.start[3] == reused and t.end[3] == reused + 64
     assert t.mode[5] == DENOISE and t.start[5] == 400 and t.step[5] == 0 and t.ordinal[5] == 2
     t.ctrl.zero_()
     t.ctrl[3] = 1 << 30
@@ -409,7 +411,8 @@ def test_claim_lanes():
         assert torch.equal(other.tokens[:own], plain.tokens[:own]), name
 
 
-def test_prompt_chunks():
+@pytest.mark.parametrize("reused", [0, 192])
+def test_prompt_chunks(reused):
     """Prompt chunks of a row count that is no canvas length (96 rows, a 100-token prompt): admit, the next chunk,
     then the request parks for canvas rows, with and without lanes."""
     from dlmrt.models.diffusion_gemma import kernels as gk
@@ -418,13 +421,16 @@ def test_prompt_chunks():
         t = stage_state()
         place(t, [(6, 96, 32)])
         t.mode[6] = ADMIT
+        t.P[6, 0], t.plen[6] = reused, reused + 100
         t.tokens.fill_(-7)
         gk.admit(t.mode, t.P, t.tokens, t.canvas, t.accepted, t.start, t.end, t.left, t.step, t.remaining, t.seed,
                  t.ordinal, t.slots, t.offsets, t.lengths, t.prompt, t.plen, W, V, BLOCKS)
         torch.cuda.synchronize()
-        assert torch.equal(t.tokens[:96], t.prompt[6, :96]) and [t.start[6], t.end[6], t.mode[6]] == [0, 96, PREFILL]
+        assert torch.equal(t.tokens[:96], t.prompt[6, reused:reused + 96])
+        assert [t.start[6], t.end[6], t.mode[6]] == [reused, reused + 96, PREFILL]
         advance(t, fused)
-        assert torch.equal(t.tokens[:4], t.prompt[6, 96:100]) and bool((t.tokens[4:96] == 0).all())
-        assert [t.start[6], t.end[6], t.mode[6]] == [96, 192, PREFILL]
+        assert torch.equal(t.tokens[:4], t.prompt[6, reused + 96:reused + 100])
+        assert bool((t.tokens[4:96] == 0).all())
+        assert [t.start[6], t.end[6], t.mode[6]] == [reused + 96, reused + 192, PREFILL]
         advance(t, fused)
-        assert t.mode[6] == SWITCH and t.P[6, :2].tolist() == [100, 0] and t.ctrl[2] == 1
+        assert t.mode[6] == SWITCH and t.P[6, :2].tolist() == [reused + 100, 0] and t.ctrl[2] == 1

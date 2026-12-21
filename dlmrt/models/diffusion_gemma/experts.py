@@ -80,10 +80,18 @@ class TrtllmExperts:
         h = torch.empty_like(h0)
         start, leftpad = torch.zeros(1, device=dev, dtype=torch.int32), torch.zeros(1, device=dev, dtype=torch.int32)
         end = torch.full((1,), c.block_size, device=dev, dtype=torch.int32)
+        paged = {}
+        if model.block_table is not None:
+            pages = -(-c.block_size // model.kv_block_size)
+            if pages > model.kv_num_blocks:
+                raise ValueError("KV pool must hold at least one canvas")
+            model.block_table[0, :pages] = torch.arange(pages, device=dev, dtype=torch.int32)
+            paged = dict(slots=torch.zeros(c.block_size, device=dev, dtype=torch.int32),
+                         index=torch.arange(c.block_size, device=dev, dtype=torch.int32), block=c.block_size)
 
         def forward():
             h.copy_(h0)
-            model.forward(h, start, end, leftpad, causal=False, splits=1)
+            model.forward(h, start, end, leftpad, causal=False, splits=1, **paged)
 
         timed = []
         for tactic in t.candidates:
