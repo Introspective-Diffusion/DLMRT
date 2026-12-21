@@ -53,7 +53,7 @@ class Attention:
                                       num_splits=splits)
 
     def __call__(self, sliding, q, k, v, start, end, leftpad, causal, splits, schedule, slots=None, index=None,
-                 block=0, modes=None, state=None):
+                 block=0, modes=None, state=None, block_table=None):
         """`slots` / `index` (per row): row r at position start[slots[r]] + index[r] of the arena k/v[slots[r]], each
         request's rows `block`-aligned (Triton only). `modes` (with `slots`): per slot, causal rows for commit /
         prefill, canvas rows otherwise (`causal` unused). `state`: the rows' slot state (see kernels.embed)."""
@@ -61,7 +61,7 @@ class Attention:
             raise ValueError("batched requests need the Triton attention (DLMRT_DG_ATTENTION=triton on Hopper)")
         tiles = dict(self.tiles(sliding, k.shape[2]))
         if slots is not None:
-            tiles.update(slots=slots, index=index, block=block, state=state)
+            tiles.update(slots=slots, index=index, block=block, state=state, block_table=block_table)
         query_rows = (block if slots is not None else q.shape[1]) * q.shape[2] // k.shape[2]
         if "block_m" in tiles and query_rows % tiles["block_m"]:
             # Short canvases: halve the query tile until it divides the rows (Triton's dot needs >= 16).

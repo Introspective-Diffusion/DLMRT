@@ -34,6 +34,12 @@ SOFTWARE.
 
 ## SGLang and vLLM
 
+`dlmrt/runtime/kv_blocks.py` vendors `KVCacheBlock` and `FreeKVCacheBlockQueue` from
+[vLLM v0.11.2, v1/core/kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/v0.11.2/vllm/v1/core/kv_cache_utils.py).
+Only the imports and local hash type alias are adapted. `dlmrt/runtime/prefix_cache.py`
+uses those components and V1's reference-counted, lazily evicted page-pool design.
+They are covered by the Apache License 2.0 in LICENSE and the vLLM copyright below.
+
 `dlmrt/ops/triton/sglang_fused_moe.py` is adapted from the Triton fused-MoE kernel and launcher of
 [SGLang](https://github.com/sgl-project/sglang) (`python/sglang/srt/layers/moe/fused_moe_triton/`), which SGLang
 adapted from [vLLM](https://github.com/vllm-project/vllm)'s `fused_moe.py`. The row-statistics kernel in

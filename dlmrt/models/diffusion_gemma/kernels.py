@@ -243,9 +243,10 @@ def _norm_rope(a, b, W, cos, sin, lo, hi, heads, OUT, eps, D: tl.constexpr, ROPE
 
 
 @triton.jit
-def _qkv_rope(QKV, QW, KW, COS, SIN, START, Q, K, V, SLOTS, INDEX, STATE, S, eps, HQ: tl.constexpr,
+def _qkv_rope(QKV, QW, KW, COS, SIN, START, Q, K, V, SLOTS, INDEX, STATE, TABLE, S, eps, HQ: tl.constexpr,
               HK: tl.constexpr, D: tl.constexpr, HAS_V: tl.constexpr, KV_FP8: tl.constexpr, QH: tl.constexpr,
-              HAS_SLOTS: tl.constexpr = False, HAS_STATE: tl.constexpr = False):
+              HAS_SLOTS: tl.constexpr = False, HAS_STATE: tl.constexpr = False, PAGE: tl.constexpr = 0,
+              TABLE_STRIDE: tl.constexpr = 0):
     """One row: all its heads (QH == HQ), or, per program along axis 1, QH of its query heads / its K and V.
     HAS_SLOTS: row r belongs to the request at slot SLOTS[r], at position START[slot] + INDEX[r] of the slot's
     arena K/V[slot] (S positions per slot); HAS_STATE: START[slot] read at STATE[r, 0] instead (see embed)."""
@@ -258,8 +259,9 @@ def _qkv_rope(QKV, QW, KW, COS, SIN, START, Q, K, V, SLOTS, INDEX, STATE, S, eps
             pos = tl.load(STATE + row * 4) + tl.load(INDEX + row)
         else:
             pos = tl.load(START + slot) + tl.load(INDEX + row)
-        K += slot.to(tl.int64) * S * HK * D
-        V += slot.to(tl.int64) * S * HK * D
+        if PAGE == 0:
+            K += slot.to(tl.int64) * S * HK * D
+            V += slot.to(tl.int64) * S * HK * D
     else:
         pos = tl.load(START) + row
     half = tl.arange(0, D // 2)
@@ -285,22 +287,32 @@ def _qkv_rope(QKV, QW, KW, COS, SIN, START, Q, K, V, SLOTS, INDEX, STATE, S, eps
         vb = tl.load(v_src + hk + hi).to(tl.float32)
         cos = tl.load(COS + pos * (D // 2) + half).to(tl.float32)[None, :]
         sin = tl.load(SIN + pos * (D // 2) + half).to(tl.float32)[None, :]
-        _norm_rope(ka, kb, KW, cos, sin, lo, hi, hk, K + pos.to(tl.int64) * HK * D, eps, D, True, KV_FP8)
-        _norm_rope(va, vb, QW, cos, sin, lo, hi, hk, V + pos.to(tl.int64) * HK * D, eps, D, False, KV_FP8)
+        if PAGE > 0:
+            page = tl.load(TABLE + slot * TABLE_STRIDE + pos // PAGE)
+            physical = page.to(tl.int64) * PAGE + pos % PAGE
+        else:
+            physical = pos.to(tl.int64)
+        _norm_rope(ka, kb, KW, cos, sin, lo, hi, hk, K + physical * HK * D, eps, D, True, KV_FP8)
+        _norm_rope(va, vb, QW, cos, sin, lo, hi, hk, V + physical * HK * D, eps, D, False, KV_FP8)
     _release()
 
 
 def qkv_rope(qkv, q_weight, k_weight, cos, sin, start, q, k, v, heads, kv_heads, head_dim, has_v, eps,
-             kv_fp8=False, split=False, slots=None, index=None, state=None):
+             kv_fp8=False, split=False, slots=None, index=None, state=None, block_table=None):
     """Q/K norm + RoPE, V norm; Q to `q`, K/V into the arena at [start, start + rows) (FP8-rounded with kv_fp8).
     `split`: 4 query heads per program and one program for K/V, rather than one program per row. `slots` / `index`
     (per row): row r at position start[slots[r]] + index[r] of arena slot slots[r]; `state` (per row, see embed):
     start[slots[r]] at state[r, 0]."""
     qh = min(4, heads) if split else heads
+    if block_table is not None and slots is None:
+        raise ValueError("paged KV writes require per-row request slots")
     grid = (qkv.shape[0], heads // qh + 1 if split else 1)
     _qkv_rope[grid](qkv, q_weight, k_weight, cos, sin, start, q, k, v, slots if slots is not None else start,
-                    index if index is not None else start, state if state is not None else start, k.shape[1], eps,
+                    index if index is not None else start, state if state is not None else start,
+                    block_table if block_table is not None else start, k.shape[1], eps,
                     heads, kv_heads, head_dim, has_v, kv_fp8, qh, slots is not None, state is not None,
+                    k.shape[1] if block_table is not None else 0,
+                    block_table.shape[1] if block_table is not None else 0,
                     num_warps=4 if split or head_dim <= 256 else 8, **LAUNCH)
     return q
 
@@ -1044,9 +1056,10 @@ def _admit(MODE, P, TOKENS, OUT, ACCEPTED, START, END, LEFTPAD, STEP, REMAINING,
     o = tl.load(OFFSETS + slot)
     if (rows != B) & (rows != B1) & (rows != B2) & (rows != B3):
         if tl.load(MODE + slot) == ADMIT:
-            _prompt_chunk(TOKENS + o, PROMPT, slot, 0, rows, tl.load(PLEN + slot), prompt_stride, B0)
-            tl.store(START + slot, 0)
-            tl.store(END + slot, rows)
+            pos = tl.load(P + slot * 3)
+            _prompt_chunk(TOKENS + o, PROMPT, slot, pos, rows, tl.load(PLEN + slot), prompt_stride, B0)
+            tl.store(START + slot, pos)
+            tl.store(END + slot, pos + rows)
             tl.store(REMAINING + slot, 0)
             tl.store(MODE + slot, PREFILL)
     if rows == B:
@@ -1075,9 +1088,10 @@ def _admit_one(MODE, P, TOKENS, OUT, ACCEPTED, START, END, LEFTPAD, STEP, REMAIN
     if mode == ADMIT:
         i = tl.arange(0, B)
         plen = tl.load(PLEN + slot)
-        tl.store(TOKENS + i, tl.load(PROMPT + slot.to(tl.int64) * prompt_stride + i, i < plen, 0))
-        tl.store(START + slot, 0)
-        tl.store(END + slot, B)
+        pos = tl.load(P + slot * 3)
+        tl.store(TOKENS + i, tl.load(PROMPT + slot.to(tl.int64) * prompt_stride + pos + i, pos + i < plen, 0))
+        tl.store(START + slot, pos)
+        tl.store(END + slot, pos + B)
         tl.store(REMAINING + slot, 0)
         tl.store(MODE + slot, PREFILL)
     elif mode == SWITCH:

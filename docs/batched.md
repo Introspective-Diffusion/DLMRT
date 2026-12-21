@@ -255,6 +255,7 @@ and 4 × N above (the first problems of the file). Aggregate tok/s, mean of thre
 - **Not in `dlmrt serve` or `LLM` yet.** A launch returns to the host only when a request finishes or parks, so
   streaming canvases as they finish and admitting a request that arrives during a launch need a loop the host can
   interrupt; the server runs one request at a time through GemmaEngine.
-- **KV**: contiguous per-request arenas sized for the longest request; no paging or prefix cache.
+- **KV**: contiguous per-request arenas by default. Opt-in [paged prefix sharing](prefix-cache.md) retains complete
+  causal prompt pages across requests and runs; writable suffixes remain private.
 - **Modes**: diffusion only. Self-speculation (the commit pass verifying a drafted canvas) and an autoregressive
   low-row path are the next tiers for higher load.

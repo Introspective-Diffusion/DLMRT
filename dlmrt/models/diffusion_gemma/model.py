@@ -33,7 +33,7 @@ def _rope_table(inv_freq, max_seq_len):
 
 class GemmaModel:
     def __init__(self, config, weights, max_seq_len, group=None, precision="bf16", *, slots=1, max_rows=None,
-                 row_buckets=()):
+                 row_buckets=(), kv_block_size=0, kv_num_blocks=None):
         """`group`: a `parallel.Group` to shard over, or None for one GPU. Attention heads, dense-MLP columns and
         the vocabulary are split Megatron-style, experts are split whole (expert parallelism); the full layers'
         two KV heads are replicated when there are more ranks than KV heads.
@@ -45,6 +45,15 @@ class GemmaModel:
         one canvas), and the expert kernels' tactics also tuned for the row counts in `row_buckets`."""
         self.config = c = config
         self.max_seq_len = max_seq_len
+        if kv_block_size and (kv_block_size < 16 or kv_block_size & (kv_block_size - 1)):
+            raise ValueError("kv_block_size must be a power of two >= 16")
+        if kv_block_size and (group is not None or slots < 2):
+            raise ValueError("paged KV requires a TP=1 batched model")
+        if kv_num_blocks is not None and (not kv_block_size or kv_num_blocks < 1):
+            raise ValueError("kv_num_blocks requires a positive paged KV capacity")
+        self.kv_block_size = kv_block_size
+        pages = -(-max_seq_len // kv_block_size) if kv_block_size else 0
+        self.kv_num_blocks = (kv_num_blocks or slots * pages) if kv_block_size else 0
         self.group = group
         self.precision = precision
         self.kv_fp8 = precision == "nvfp4"
@@ -156,12 +165,16 @@ class GemmaModel:
         if weights:
             raise ValueError(f"Unconsumed checkpoint weights: {sorted(weights)[:8]}")
         self.attention = Attention(c, self.device, max_seq_len, self.dtype)
+        if kv_block_size:
+            self.attention.fa3 = False
+        self.block_table = torch.zeros(slots, pages, device=self.device, dtype=torch.int32) if kv_block_size else None
         self.blackwell = torch.cuda.get_device_capability(self.device)[0] >= 10
         # The FP8 KV cache holds FP8 values in BF16 storage: reading FP8 costs the Triton kernel more than the bytes
         # it saves, and FA3 reads BF16.
         self.k, self.v = [], []
         for layer in self.layers:
-            shape = (slots, max_seq_len, layer["kv_heads"], layer["head_dim"])
+            shape = ((self.kv_num_blocks, kv_block_size) if kv_block_size else (slots, max_seq_len)) + \
+                (layer["kv_heads"], layer["head_dim"])
             self.k.append(torch.zeros(shape, device=self.device, dtype=self.dtype))
             self.v.append(torch.zeros(shape, device=self.device, dtype=self.dtype))
         d, dg = c.head_dim, c.global_head_dim
@@ -266,9 +279,9 @@ class GemmaModel:
         q = torch.empty((1, rows, hq, d), device=h.device, dtype=h.dtype)
         gk.qkv_rope(layer["qkv"](x), layer["q_norm"], layer["k_norm"], cos, sin, start, q, self.k[i], self.v[i],
                     hq, hk, d, layer["sliding"], eps, kv_fp8=self.kv_fp8, split=self.blackwell, slots=slots, index=index,
-                    state=state)
+                    state=state, block_table=self.block_table)
         a = self.attention(layer["sliding"], q, self.k[i], self.v[i], start, end, leftpad, causal, splits, schedule,
-                           slots=slots, index=index, block=block, modes=modes, state=state)
+                           slots=slots, index=index, block=block, modes=modes, state=state, block_table=self.block_table)
         attn = self.reduce(layer["o"](a.view(rows, -1), out=self.attn_out), f"{i}.attn")
         fp4 = self.experts.quantized(layer) if FUSED_QUANT and hasattr(self.experts, "quantized") else None
         gk.post_attn(h, attn, layer["post_attn"], layer["pre_mlp"], layer["pre_moe"], layer["router_scale"],

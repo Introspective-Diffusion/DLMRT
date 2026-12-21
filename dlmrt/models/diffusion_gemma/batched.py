@@ -45,6 +45,7 @@ import torch
 
 from ...ops.extensions import block_graph
 from ...runtime.generation import check_prompt
+from ...runtime.prefix_cache import PrefixCache
 from . import kernels as gk
 from .config import GemmaConfig, GemmaDecode
 from .model import GemmaModel
@@ -74,6 +75,7 @@ class BatchedResult:
     blocks: list = field(default_factory=list)  # canvas length per canvas
     admitted_forward: int = 0  # forwards the run had done at admission
     canvas_forwards: list = field(default_factory=list)  # per canvas, the run's forwards before the one that ended it
+    cached_tokens: int = 0
 
     @property
     def first_forwards(self):
@@ -184,7 +186,8 @@ def sizes(blocks, max_batch, max_rows=None, *, fused=False, lane_cap=0.4, lane_m
 
 class BatchedGemmaEngine:
     def __init__(self, model, decoder=None, max_batch=8, *, blocks=None, stops=None, policy=None, max_rows=None,
-                 fused=False, lane_share=None, lane_cap=0.4, lane_min=8, lane_block=64, prefill=None):
+                 fused=False, lane_share=None, lane_cap=0.4, lane_min=8, lane_block=64, prefill=None,
+                 prefix_cache=False):
         """`blocks`: the canvas lengths requests may use (one to four powers of two; default the checkpoint's
         canvas_length), `stops`: {length: GemmaDecode stop rule} (default the decoder's for every length), `policy`:
         n -> the canvas length for a batch of n requests (default the longest; see LoadPolicy), `max_rows`: the rows a
@@ -208,7 +211,12 @@ class BatchedGemmaEngine:
         runs as without `fused`.
 
         `model`: a GemmaModel at TP=1 built with slots >= max_batch + 1 and row_buckets = the row buckets of `sizes`
-        for these options, max_rows >= the last of them (see `load`)."""
+        for these options, max_rows >= the last of them (see `load`).
+
+        `prefix_cache`: reuse complete causal prompt pages across requests and runs. Requires a paged model
+        (`load` builds one). Cache keys include prefill chunk size. Incomplete prompt pages and generated KV are
+        private. Reusing a prefix can change batch shapes and floating-point reductions; token identity with an
+        uncached run is not promised. An engine instance runs one host loop at a time."""
         self.model = m = model
         self.decoder = decoder or GemmaDecode()
         c = m.config
@@ -248,6 +256,18 @@ class BatchedGemmaEngine:
         self.aligns = sorted({min(b, 64) for b in self.blocks})
         self.idle = m.slots - 1
         dev = m.device
+        self.prefix_cache = None
+        if getattr(m, "kv_block_size", 0):
+            self.prefix_cache = PrefixCache(m.kv_num_blocks, m.kv_block_size, enabled=prefix_cache)
+            # A permanent, private arena for padded rows. It is outside request
+            # leases and is never published or evicted.
+            idle = self.prefix_cache.acquire(self.idle, [], max(self.blocks), max(self.blocks))
+            self.block_table_host = torch.zeros_like(m.block_table, device="cpu").pin_memory()
+            self.block_table_np = self.block_table_host.numpy()
+            self.block_table_np[self.idle, :len(idle.blocks)] = idle.block_ids
+            m.block_table.copy_(self.block_table_host)
+        elif prefix_cache:
+            raise ValueError("prefix_cache requires a model loaded with kv_block_size")
         rows, n_slots = self.row_buckets[-1], m.slots
         i32 = {"device": dev, "dtype": torch.int32}
         # Rows: request p owns [offset[slot], offset[slot] + length[slot]) for slot = slots[p]; commit lanes follow
@@ -321,16 +341,20 @@ class BatchedGemmaEngine:
             self._capture()
 
     @classmethod
-    def load(cls, path, decoder=None, max_batch=8, *, max_seq_len, device=None, precision=None, **options):
-        """The engine over GemmaModel.load(path, max_seq_len, ...) at TP=1, built with the KV slots, rows and expert
-        tactics these `options` (the constructor's) need. The KV cache holds max_batch + 1 arenas of max_seq_len
-        positions."""
+    def load(cls, path, decoder=None, max_batch=8, *, max_seq_len, device=None, precision=None,
+             prefix_cache=False, kv_block_size=256, kv_num_blocks=None, paged_kv=False, **options):
+        """Build a TP=1 model with this engine's rows and expert tactics. By default KV is contiguous.
+        `prefix_cache` or `paged_kv` enables a physical page pool of `kv_num_blocks` pages (default the contiguous
+        capacity, rounded to pages). `paged_kv` without caching is useful as the no-reuse control in benchmarks.
+        The pool reserves each active request's writable suffix up front; admission waits when capacity is tight."""
         opts = dict(options)
         blocks = tuple(opts.pop("blocks", None) or (GemmaConfig.load(path).block_size,))
         _, _, buckets = sizes(blocks, max_batch, **opts)
         model = GemmaModel.load(path, max_seq_len, device=device, precision=precision, slots=max_batch + 1,
-                                max_rows=buckets[-1], row_buckets=buckets)
-        return cls(model, decoder, max_batch, blocks=blocks, **opts)
+                                max_rows=buckets[-1], row_buckets=buckets,
+                                kv_block_size=kv_block_size if prefix_cache or paged_kv else 0,
+                                kv_num_blocks=kv_num_blocks)
+        return cls(model, decoder, max_batch, blocks=blocks, prefix_cache=prefix_cache, **opts)
 
     # --- captured stages ---
 
@@ -482,15 +506,28 @@ class BatchedGemmaEngine:
         rows = min(self.prefill or 0, -(-prompt // self.b0) * self.b0, self.max_rows // self.b0 * self.b0)
         return rows if rows > block else block
 
-    def _admit(self, ids, max_new_tokens, seed, slot):
+    def _admit(self, ids, max_new_tokens, seed, slot, reused=0):
         n = len(ids)
         self.prompt_np[slot, :n] = ids
-        self.params_np[slot] = (0, 0, seed)
+        self.params_np[slot] = (reused, 0, seed)
         self.prompt[slot, :n].copy_(self.prompt_host[slot, :n], non_blocking=True)
         self.params[slot].copy_(self.params_host[slot], non_blocking=True)
         self.prompt_len[slot] = n
         self.max_new[slot] = max_new_tokens
-        self.mode[slot] = ADMIT
+        self.mode[slot] = SWITCH if reused == n else ADMIT
+
+    def clear_prefix_cache(self):
+        """Drop retained prefixes between runs, preserving the padding lease."""
+        cache = self.prefix_cache
+        if cache is not None:
+            if set(cache.leases) != {self.idle}:
+                raise RuntimeError("cannot clear cache during a run")
+            cache.cached.clear()
+            for b in cache.blocks:
+                b.reset_hash()
+
+    def prefix_cache_metrics(self):
+        return self.prefix_cache.metrics() if self.prefix_cache is not None else {}
 
     def _move(self, moves, lanes=()):
         """Carried rows (src, dst, rows) to their new place, and the tokens of lane commits (src, dst, rows)."""
@@ -619,7 +656,33 @@ class BatchedGemmaEngine:
         max_batch), or phases [(concurrency, requests), ...] that apply to the requests in prompt order (the last
         phase's concurrency past them). Returns BatchedResults in prompt order; `on_finish(result)` is called as each
         request finishes."""
+        cache = getattr(self, "prefix_cache", None)
+        if getattr(self, "_running", False):
+            raise RuntimeError("BatchedGemmaEngine.run is not reentrant")
+        self._running = True
+        if cache is not None:
+            cache.reset_stats()
+        try:
+            return self._run(prompts, max_new_tokens, concurrency=concurrency, seed=seed,
+                             stop_on_eos=stop_on_eos, on_finish=on_finish)
+        finally:
+            try:
+                if cache is not None:
+                    # Includes validation/callback failures. Wait before allowing
+                    # another run to recycle physical pages from an aborted graph.
+                    torch.cuda.synchronize(self.model.device)
+                    for slot in list(cache.leases):
+                        if slot != self.idle:
+                            cache.release(slot)
+                    self.mode.fill_(IDLE)
+            finally:
+                self._running = False
+
+    def _run(self, prompts, max_new_tokens, *, concurrency=None, seed=None, stop_on_eos=True, on_finish=None):
         m = self.model
+        cache = getattr(self, "prefix_cache", None)
+        if cache is not None:
+            prompts = [check_prompt(p, max_new_tokens, m.config.vocab_size) for p in prompts]
         phases = [(concurrency or self.max_batch, len(prompts))] if not isinstance(concurrency, (list, tuple)) \
             else list(concurrency)
         seed = self.decoder.seed if seed is None else seed
@@ -653,7 +716,17 @@ class BatchedGemmaEngine:
             if max(len(ids) + self.span(max_new_tokens), -(-len(ids) // rows) * rows) > m.max_seq_len:
                 raise ValueError("Request exceeds max_seq_len")
             slot = free.pop()
-            self._admit(ids, max_new_tokens, seed, slot)
+            if cache is not None:
+                positions = max(len(ids) + self.span(max_new_tokens), -(-len(ids) // rows) * rows)
+                lease = cache.acquire(slot, ids, positions, rows)
+                self.block_table_np[slot, :] = 0
+                self.block_table_np[slot, :len(lease.blocks)] = lease.block_ids
+                m.block_table[slot].copy_(self.block_table_host[slot], non_blocking=True)
+                if lease.reused == len(ids):
+                    rows = block
+                self._admit(ids, max_new_tokens, seed, slot, lease.reused)
+            else:
+                self._admit(ids, max_new_tokens, seed, slot)
             taken += 1
             return _Request(rid, slot, time.perf_counter(), rows, clock=clock)
 
@@ -672,8 +745,16 @@ class BatchedGemmaEngine:
                             want[r.slot] = r.block
 
                 def admissible():
-                    return pending and alive < limit() and \
-                        used + self.prompt_rows(len(pending[-1][1]), target) <= self.max_rows
+                    if not pending or alive >= limit():
+                        return False
+                    ids = pending[-1][1]
+                    rows = self.prompt_rows(len(ids), target)
+                    positions = max(len(ids) + self.span(max_new_tokens), -(-len(ids) // rows) * rows)
+                    if positions > m.max_seq_len:
+                        raise ValueError("Request exceeds max_seq_len")
+                    if used + rows > self.max_rows:
+                        return False
+                    return cache is None or cache.can_acquire(ids, positions, rows)
 
                 for p in range(len(batch)):
                     if batch[p] is None and admissible():
@@ -690,6 +771,8 @@ class BatchedGemmaEngine:
                 while admissible():
                     batch.append(take(target))
                     alive, used = alive + 1, used + batch[-1].block
+                if not batch and pending:
+                    raise MemoryError("KV page pool or row budget cannot fit the next request")
                 for r in batch:
                     want.setdefault(r.slot, target)
                 rows, head, bucket, claims = self._layout(batch, want, alive, target, claimed)
@@ -710,6 +793,10 @@ class BatchedGemmaEngine:
                 now = time.perf_counter()
                 ctrl, modes = back[:8], back[8:]
                 at, clock = clock, ctrl[6]
+                if cache is not None:
+                    for r in batch:
+                        if modes[r.slot] not in (ADMIT, PREFILL):
+                            cache.publish(r.slot)
                 if self.fused:
                     lane = back[self.lane_at:]
                     self.lane_stats = lane[:16]
@@ -729,6 +816,9 @@ class BatchedGemmaEngine:
                 for p, out in zip(done, outs):
                     r = batch[p]
                     res = self._collect(r, out, max_new_tokens, eos, now)
+                    if cache is not None:
+                        res.cached_tokens = cache.leases[r.slot].reused
+                        cache.release(r.slot)
                     results[r.rid] = res
                     if on_finish is not None:
                         on_finish(res)

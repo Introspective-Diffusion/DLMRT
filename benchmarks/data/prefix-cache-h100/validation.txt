@@ -1,0 +1,184 @@
+Validation on H100 BF16, CUDA 12.9, Torch 2.11.0, Triton 3.9.0.
+DLMRT_DG_ATTENTION=triton, OMP_NUM_THREADS=1.
+Paths below are portable replacements.
+
+
+Paged kernels and resumed admission
+$ compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 python -m pytest -q tests/test_gemma_paged_kernels.py tests/test_gemma_batched_kernels.py -k "paged or admit_and_control or prompt_chunks" --tb=short
+========= COMPUTE-SANITIZER
+..............................................                           [100%]
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_paged_kernels.py::test_paged_attention[False-1-16-256-4]
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+46 passed, 10 deselected, 2 warnings in 54.91s
+========= ERROR SUMMARY: 0 errors
+
+
+Adaptive/fused checkpoint paths
+$ DLMRT_DG_CHECKPOINT=DG_CKPT compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 python -m pytest -x -q tests/test_gemma_prefix_modes.py --tb=short
+========= COMPUTE-SANITIZER
+..                                                                       [100%]
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_prefix_modes.py::test_adaptive_canvases_and_prefill[True-256-256]
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+2 passed, 2 warnings in 288.62s (0:04:48)
+========= ERROR SUMMARY: 0 errors
+
+
+Regression
+$ python -m pytest -q tests/test_prefix_cache.py tests/test_gemma_batched_host.py tests/test_gemma_batched_kernels.py tests/test_gemma_kernels.py --tb=short
+.................................s...................................... [ 75%]
+........................                                                 [100%]
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_batched_kernels.py::test_attention_slots[True]
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+95 passed, 1 skipped, 2 warnings in 50.20s
+
+
+Prefix checkpoint lifecycle
+$ DLMRT_DG_CHECKPOINT=DG_CKPT python -m pytest -x -q tests/test_gemma_prefix_engine.py --tb=short
+........                                                                 [100%]
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_prefix_engine.py::test_single_request_warm_identity[256]
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+8 passed, 2 warnings in 50.86s
+
+
+Existing checkpoint tests
+$ DLMRT_DG_CHECKPOINT=DG_CKPT python -m pytest -x -q tests/test_gemma_batched_engine.py -k "not identity_32" --tb=short
+...                                                                      [100%]
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_batched_engine.py::test_identity_256
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+3 passed, 1 deselected, 2 warnings in 106.04s (0:01:46)
+
+
+Existing 32-token identity (this change; FAILED)
+$ DLMRT_DG_CHECKPOINT=DG_CKPT python -m pytest -x -q tests/test_gemma_batched_engine.py -k identity_32 --tb=short
+F
+=================================== FAILURES ===================================
+_______________________________ test_identity_32 _______________________________
+tests/test_gemma_batched_engine.py:95: in test_identity_32
+    identical(GemmaEngine(m32, d), BatchedGemmaEngine(m32, d, 1), prompts)
+tests/test_gemma_batched_engine.py:64: in identical
+    assert a.token_ids == b.token_ids and a.denoise_steps == b.denoise_steps, (len(a.token_ids), len(b.token_ids))
+E   AssertionError: (143, 162)
+E   assert ([101, 108, 20...51, 1217, ...] == [107, 107, 10...21, 1586, ...]
+E
+E     At index 0 diff: 101 != 107
+E     Right contains 19 more items, first extra item: 108
+E     Use -v to get more diff)
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_batched_engine.py::test_identity_32
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_gemma_batched_engine.py::test_identity_32 - AssertionError:...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 3 deselected, 2 warnings in 49.73s
+
+
+Existing 32-token identity (unmodified 8baf12e; FAILED)
+$ DLMRT_DG_CHECKPOINT=DG_CKPT python -m pytest -x -q tests/test_gemma_batched_engine.py -k identity_32 --tb=short
+F
+=================================== FAILURES ===================================
+_______________________________ test_identity_32 _______________________________
+tests/test_gemma_batched_engine.py:95: in test_identity_32
+    identical(GemmaEngine(m32, d), BatchedGemmaEngine(m32, d, 1), prompts)
+tests/test_gemma_batched_engine.py:64: in identical
+    assert a.token_ids == b.token_ids and a.denoise_steps == b.denoise_steps, (len(a.token_ids), len(b.token_ids))
+E   AssertionError: (163, 127)
+E   assert ([107, 2021, 2...17, 1551, ...] == [107, 2021, 2...17, 1551, ...]
+E
+E     At index 3 diff: 1586 != 855
+E     Left contains 36 more items, first extra item: 532
+E     Use -v to get more diff)
+=============================== warnings summary ===============================
+../../../usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14
+  /usr/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+tests/test_gemma_batched_engine.py::test_identity_32
+  /usr/local/lib/python3.11/dist-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_gemma_batched_engine.py::test_identity_32 - AssertionError:...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 3 deselected, 2 warnings in 85.78s (0:01:25)
+
+Static checks (final working tree):
+$ ruff check .  # ruff 0.17.0
+All checks passed!
+$ python -m compileall -q dlmrt tests examples benchmarks tools
+Exit 0
+$ python tools/check_imports.py
+import errors: 0
+$ git diff --check
+Exit 0
+
+Vendored KVCacheBlock and FreeKVCacheBlockQueue ASTs match vLLM v0.11.2 exactly.
+Only imports and the local BlockHashWithGroupId alias are adapted.

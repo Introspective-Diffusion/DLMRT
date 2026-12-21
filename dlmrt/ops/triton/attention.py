@@ -10,11 +10,11 @@ from .common import LAUNCH, _release, _wait
 
 
 @triton.jit
-def _attention(Q, K, V, O, PO, PL, START, END, LEFT, SLOTS, INDEX, MODES, STATE, S, scale, HQ: tl.constexpr,
+def _attention(Q, K, V, O, PO, PL, START, END, LEFT, SLOTS, INDEX, MODES, STATE, TABLE, S, scale, HQ: tl.constexpr,
                HK: tl.constexpr, D: tl.constexpr, DV: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                CAUSAL: tl.constexpr, WINDOW: tl.constexpr, HAS_LEFT: tl.constexpr, SPLITS: tl.constexpr,
                ROWS: tl.constexpr, GRID: tl.constexpr, HAS_SLOTS: tl.constexpr = False, MIXED: tl.constexpr = False,
-               HAS_STATE: tl.constexpr = False):
+               HAS_STATE: tl.constexpr = False, PAGE: tl.constexpr = 0, TABLE_STRIDE: tl.constexpr = 0):
     """Flash attention, FP32 scores times `scale`. Query heads of one KV head are packed along M; each program owns
     one DV-wide slice of the output (the QK product is recomputed per slice) and, with SPLITS > 1, one of SPLITS key
     ranges, written as a normalized FP32 partial and its log-sum-exp. Keys: [LEFT, END) (HAS_LEFT), causal up to
@@ -41,8 +41,9 @@ def _attention(Q, K, V, O, PO, PL, START, END, LEFT, SLOTS, INDEX, MODES, STATE,
             LEFT = START + 2
             MODES = START + 3
             at = 0
-        K += slot.to(tl.int64) * S * HK * D
-        V += slot.to(tl.int64) * S * HK * D
+        if PAGE == 0:
+            K += slot.to(tl.int64) * S * HK * D
+            V += slot.to(tl.int64) * S * HK * D
         m = tl.arange(0, BLOCK_M)
         row = q0 + m // group
         grow = first_row + m // group
@@ -102,7 +103,12 @@ def _attention(Q, K, V, O, PO, PL, START, END, LEFT, SLOTS, INDEX, MODES, STATE,
         live = kpos < end
         if HAS_LEFT and not MIXED:
             live = live & (kpos >= left)
-        base = (kpos.to(tl.int64) * HK + kv) * D
+        if PAGE > 0:
+            page = tl.load(TABLE + slot * TABLE_STRIDE + kpos // PAGE, live, 0)
+            physical = page.to(tl.int64) * PAGE + kpos % PAGE
+        else:
+            physical = kpos.to(tl.int64)
+        base = (physical * HK + kv) * D
         k = tl.load(K + base[:, None] + d[None, :], live[:, None], 0.0).to(tl.bfloat16)
         s = tl.dot(q, tl.trans(k)) * scale
         keep = live[None, :]
@@ -154,7 +160,7 @@ def _attention_combine(PO, PL, O, ROWS: tl.constexpr, D: tl.constexpr, SPLITS: t
 
 def attention(q, k, v, start, end, causal, out=None, *, window=0, left=None, programs=128, block_m=64, block_n=32,
               dv=256, num_warps=4, num_stages=2, scale=1.0, grid=0, slots=None, index=None, block=0, modes=None,
-              state=None):
+              state=None, block_table=None):
     """q [1, rows, HQ, D] over the arena k/v [1, S, HK, D] (BF16 or FP8) at [0, end); rows sit at
     [start, start + rows). `left` (a device scalar) drops keys below it; `window` > 0 limits causal rows to their
     last `window` keys; `grid` > 0 makes rows block-causal on that grid (LLaDA's prefill). `scale`: softmax scale.
@@ -167,6 +173,8 @@ def attention(q, k, v, start, end, causal, out=None, *, window=0, left=None, pro
     (start, end, left, mode), read instead of start / end / left / modes at the slot."""
     _, rows, hq, d = q.shape
     hk = k.shape[2]
+    if block_table is not None and slots is None:
+        raise ValueError("paged attention requires per-row request slots")
     out = torch.empty_like(q) if out is None else out
     dv = min(dv, d)
     if ((block if slots is not None else rows) * hq // hk) % block_m or d % dv:
@@ -181,10 +189,14 @@ def attention(q, k, v, start, end, causal, out=None, *, window=0, left=None, pro
                                               slots if slots is not None else start,
                                               index if index is not None else start,
                                               modes if modes is not None else start,
-                                              state if state is not None else start, k.shape[1], scale, hq, hk, d,
+                                              state if state is not None else start,
+                                              block_table if block_table is not None else start,
+                                              k.shape[1], scale, hq, hk, d,
                                               dv, block_m, block_n, causal, window, left is not None, splits,
                                               rows * hq, grid, slots is not None, modes is not None,
-                                              state is not None, num_warps=num_warps, num_stages=num_stages,
+                                              state is not None, k.shape[1] if block_table is not None else 0,
+                                              block_table.shape[1] if block_table is not None else 0,
+                                              num_warps=num_warps, num_stages=num_stages,
                                               **LAUNCH)
     if splits > 1:
         _attention_combine[(rows * hq,)](po, pl, out, rows * hq, d, splits, num_warps=4, **LAUNCH)
